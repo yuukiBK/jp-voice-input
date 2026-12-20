@@ -2,7 +2,7 @@
   "name": "jp-voice-input",
   "displayName": "日本語音声入力 (Whisper)",
   "description": "fnキーを押している間だけ録音し、Groq/OpenAIで日本語に文字起こしして Claude Code のチャット欄に入れる",
-  "version": "0.8.6",
+  "version": "0.9.0",
   "publisher": "yuukibk",
   "author": {
     "name": "Yuuki Bikai (yuukiBK)",
@@ -32,6 +32,10 @@
       {
         "command": "jpVoice.setApiKey",
         "title": "日本語音声入力: APIキーを設定"
+      },
+      {
+        "command": "jpVoice.setupLocal",
+        "title": "日本語音声入力: Mac 内の Whisper を準備（上限のときの予備）"
       },
       {
         "command": "jpVoice.copyLast",
@@ -129,13 +133,26 @@
         "jpVoice.preview": {
           "type": "boolean",
           "default": true,
-          "description": "話している途中も文字起こしして表示する（無料枠・料金を多めに使う）"
+          "description": "話している途中の文字を表示する"
+        },
+        "jpVoice.previewEngine": {
+          "type": "string",
+          "enum": [
+            "mac",
+            "cloud"
+          ],
+          "enumDescriptions": [
+            "Mac 内蔵の音声認識（macOS 26 以降・回数制限なし）",
+            "最終結果と同じクラウド（回数・料金を多めに使う）"
+          ],
+          "default": "mac",
+          "description": "途中表示に使う文字起こし。どちらでも最終結果の精度は変わらない"
         },
         "jpVoice.previewInterval": {
           "type": "number",
-          "default": 3,
-          "minimum": 1,
-          "description": "途中表示を更新する間隔（秒）"
+          "default": 1,
+          "minimum": 0.5,
+          "description": "途中表示を更新する間隔（秒）。クラウドで途中表示するときは3秒より短くならない"
         },
         "jpVoice.previewStyle": {
           "type": "string",
@@ -178,9 +195,9 @@
         },
         "jpVoice.previewMaxPerMinute": {
           "type": "number",
-          "default": 15,
+          "default": 5,
           "minimum": 1,
-          "description": "途中表示を含めた送信が直近1分でこの回数に達したら途中表示を休む（Groq 無料枠の上限は1分20回）"
+          "description": "クラウドで途中表示するとき、送信が直近1分でこの回数に達したら途中表示を休む"
         },
         "jpVoice.silenceThreshold": {
           "type": "number",

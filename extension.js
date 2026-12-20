@@ -4,6 +4,7 @@ const fs = require('fs');
 const os = require('os');
 const path = require('path');
 const readline = require('readline');
+const { LivePreview, LocalWhisper } = require('./local');
 
 const PROVIDERS = {
   groq: {
@@ -43,6 +44,9 @@ let preview = null; // { progress, resolve }
 let previewText = ''; // この録音で最後に出た途中表示の文字
 let lastRateHeaders = {};
 let requestTimes = []; // 直近の送信時刻（1分あたりの上限対策）
+let live = null; // 途中表示（Mac 内蔵の音声認識）
+let local = null; // 最終結果の予備（Mac 内の Whisper）
+let blockedUntil = 0; // この時刻まではクラウドの上限に当たっている
 
 function recentRequests() {
   const cut = Date.now() - 60000;
@@ -318,15 +322,17 @@ const PANEL_HTML = `<!doctype html><html><head><meta charset="utf-8"><style>
 
 async function previewTick(sid) {
   if (previewBusy || state !== 'recording' || sid !== session) return;
-  // 1分あたりの回数上限（Groq 無料枠は20回）に当たらないよう、最終結果のぶんを残して途中表示を間引く
-  if (recentRequests() >= (cfg('previewMaxPerMinute') || 15)) return;
+  const cloud = cfg('previewEngine') === 'cloud';
+  if (!cloud && live.unavailable) return stopPreviewLoop();
+  // クラウドで途中表示するときは、1分あたりの回数上限に当たらないよう最終結果のぶんを残して間引く
+  if (cloud && recentRequests() >= (cfg('previewMaxPerMinute') || 5)) return;
   previewBusy = true;
   try {
     const snap = await request('snapshot ' + tmpWav('preview'), (r) => (pendingSnapshot = r));
     if (!snap || !snap.file) return;
     try {
-      if (snap.seconds < 1 || sid !== session || isSilent(snap.file)) return;
-      const text = await transcribe(snap.file, 'preview', snap.seconds);
+      if (snap.seconds < (cloud ? 1 : 0.5) || sid !== session || isSilent(snap.file)) return;
+      const text = cloud ? await transcribe(snap.file, 'preview', snap.seconds) : await live.transcribe(snap.file);
       if (text && sid === session && state === 'recording') {
         previewText = text;
         updatePreview(text);
@@ -360,11 +366,14 @@ function startRecording() {
   session++;
   const sid = session;
   send('start ' + tmpWav('final'));
+  // 上限に当たっている間は、話しているうちに Mac 内の Whisper を読み込んでおく
+  if (Date.now() < blockedUntil && local.available()) local.start();
   previewText = '';
   setState('recording');
   if (cfg('preview')) {
     openPreview();
-    const ms = Math.max(1, cfg('previewInterval') || 2) * 1000;
+    const cloud = cfg('previewEngine') === 'cloud';
+    const ms = Math.max(cloud ? 3 : 0.5, cfg('previewInterval') || 1) * 1000;
     previewTimer = setInterval(() => previewTick(sid), ms);
   }
 }
@@ -397,7 +406,7 @@ async function stopRecording() {
   finalizingPreview(previewText);
   let text = '';
   try {
-    text = await transcribeWithRetry(result.file, result.seconds);
+    text = await transcribeFinal(result.file, result.seconds);
     if (text) {
       lastText = text;
       await insertText(text);
@@ -414,6 +423,88 @@ async function stopRecording() {
 }
 
 // MARK: - 文字起こし・使用量
+
+// 「try again in 14m24s」のような待ち時間をミリ秒にする
+function retryAfterMs(msg) {
+  const m = msg.match(/try again in ((?:[\d.]+(?:ms|h|m|s))+)/);
+  if (!m) return 0;
+  const unit = { ms: 1, s: 1000, m: 60000, h: 3600000 };
+  return [...m[1].matchAll(/([\d.]+)(ms|h|m|s)/g)].reduce((t, x) => t + parseFloat(x[1]) * unit[x[2]], 0);
+}
+
+// 最終結果: ふだんはクラウド。上限・通信エラー・キー未設定のときは Mac 内の Whisper に切り替える
+async function transcribeFinal(file, seconds) {
+  if (!local.available()) {
+    try {
+      return await transcribeWithRetry(file, seconds);
+    } catch (e) {
+      if (!/\b429\b/.test(e.message)) throw e;
+      log.appendLine(`[final] ${e.message}`);
+      const min = Math.ceil(retryAfterMs(e.message) / 60000);
+      throw new Error(
+        `${provider().label} の回数上限に達しました${min ? `（あと約${min}分で1回分戻ります）` : ''}。` +
+          (local.status() === 'unsupported' ? '' : 'コマンド「Mac 内の Whisper を準備」をすると、上限のときも使えます。')
+      );
+    }
+  }
+  const hasKey = !!(await ctx.secrets.get(provider().secret));
+  if (hasKey && Date.now() >= blockedUntil) {
+    try {
+      return await transcribe(file, 'final', seconds);
+    } catch (e) {
+      log.appendLine(`[final] ${e.message}`);
+      if (/\b429\b/.test(e.message)) blockedUntil = Date.now() + retryAfterMs(e.message);
+    }
+  }
+  try {
+    return await transcribeLocal(file, seconds);
+  } catch (e) {
+    log.appendLine(`[local] ${e.message}`);
+    return transcribeWithRetry(file, seconds);
+  }
+}
+
+async function transcribeLocal(file, seconds) {
+  if (style() === 'hud') hud('final', previewText || 'Mac の中で文字起こし中…');
+  else if (preview) preview.progress.report({ message: 'Mac の中で文字起こし中…' });
+  const prompt = buildPrompt();
+  const t0 = Date.now();
+  const text = await local.transcribe(file, prompt);
+  log.appendLine(`${now()} Mac 内の Whisper 音声${seconds.toFixed(1)}秒 (${Date.now() - t0}ms)`);
+  if (isHallucination(text, prompt)) {
+    log.appendLine(`[local] 無音時の出力とみなして捨てました: ${text}`);
+    return '';
+  }
+  return text;
+}
+
+async function setupLocal() {
+  const st = local.status();
+  if (st === 'unsupported') {
+    vscode.window.showInformationMessage('Mac 内の Whisper は Apple Silicon の Mac だけで使えます');
+  } else if (st === 'no-tool') {
+    const cmd = 'brew install pipx && pipx install mlx-whisper';
+    const pick = await vscode.window.showInformationMessage(
+      `先にターミナルで「${cmd}」を実行してから、もう一度このコマンドを選んでください。`,
+      'コマンドをコピー'
+    );
+    if (pick) await vscode.env.clipboard.writeText(cmd);
+  } else if (st === 'no-model') {
+    const pick = await vscode.window.showInformationMessage('Whisper のモデル（約1.6GB）をダウンロードします。', 'ダウンロード');
+    if (!pick) return;
+    try {
+      await vscode.window.withProgress(
+        { location: vscode.ProgressLocation.Notification, title: 'Whisper のモデルをダウンロード中（約1.6GB）…' },
+        () => local.download()
+      );
+      vscode.window.showInformationMessage('準備できました。クラウドの上限に当たると、自動で Mac 内の Whisper に切り替わります');
+    } catch (e) {
+      vscode.window.showErrorMessage('モデルをダウンロードできませんでした: ' + e.message);
+    }
+  } else {
+    vscode.window.showInformationMessage('Mac 内の Whisper は準備済みです。クラウドの上限に当たると自動で切り替わります');
+  }
+}
 
 // 最終結果は 429（回数上限）なら指定秒数だけ待ってやり直す
 async function transcribeWithRetry(file, seconds) {
@@ -856,6 +947,12 @@ function activate(context) {
   status.command = 'jpVoice.toggle';
   setState('idle');
   status.show();
+  const helperDir = path.join(context.extensionPath, 'helper');
+  const write = (m) => log.appendLine(m);
+  live = new LivePreview(write, helperDir, () => cfg('vocabulary') || '');
+  local = new LocalWhisper(write, helperDir);
+  const wantLive = () => cfg('preview') && cfg('previewEngine') !== 'cloud';
+  if (wantLive()) live.start();
 
   context.subscriptions.push(
     status,
@@ -875,6 +972,7 @@ function activate(context) {
       }
     }),
     vscode.commands.registerCommand('jpVoice.setApiKey', setApiKey),
+    vscode.commands.registerCommand('jpVoice.setupLocal', setupLocal),
     vscode.commands.registerCommand('jpVoice.showUsage', showUsage),
     vscode.commands.registerCommand('jpVoice.chooseStyle', chooseStyle),
     vscode.commands.registerCommand('jpVoice.checkUpdate', () => checkUpdate(true)),
@@ -888,7 +986,12 @@ function activate(context) {
       vscode.window.showInformationMessage('最後の文字起こしをコピーしました');
     }),
     { dispose: () => helper && helper.kill() },
+    { dispose: () => { live.kill(); local.kill(); } },
     vscode.workspace.onDidChangeConfiguration((e) => {
+      if (['preview', 'previewEngine', 'vocabulary'].some((k) => e.affectsConfiguration('jpVoice.' + k))) {
+        if (wantLive()) live.restart();
+        else live.kill();
+      }
       if (!e.affectsConfiguration('jpVoice.hotkey')) return;
       if (helper) {
         const old = helper;
